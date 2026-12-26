@@ -36,6 +36,7 @@ from .utils import (
 logger = init_logger(__name__)
 
 __all__ = [
+    "abort_layerwise_reload",
     "get_layerwise_info",
     "record_metadata_for_reloading",
     "initialize_layerwise_reload",
@@ -148,6 +149,8 @@ def initialize_online_processing(layer: torch.nn.Module):
     info = get_layerwise_info(layer)
 
     # Track loading progress to determine when to process/copy
+    if hasattr(layer, "loaded_shard_ids"):
+        layer.loaded_shard_ids.clear()
     info.load_numel = 0
     info.load_numel_total = get_layer_size(layer)
     _wrap_parameters_weight_loader(layer)
@@ -244,6 +247,20 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
     return online_process_loader
 
 
+def abort_layerwise_reload(model: torch.nn.Module) -> None:
+    """Restore any still-unfinalized meta layers back to their saved kernel tensors."""
+    for layer in model.modules():
+        if hasattr(layer, "loaded_shard_ids"):
+            layer.loaded_shard_ids.clear()
+        info = LAYERWISE_INFO.get(layer)
+        if info is None or not info.can_load():
+            continue
+        if info.kernel_tensors is not None:
+            _place_kernel_tensors(layer, info)
+        info.reset()
+    LOADING_LAYERS.clear()
+
+
 def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelConfig):
     """Apply processing to any layers which were not layerwise processed during loading.
     This includes attention layers and layers which have weight elements which are not
@@ -259,46 +276,52 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
     """
     deferred_attn: list[tuple[torch.nn.Module, LayerReloadingInfo]] = []
 
-    for layer in model.modules():
-        info = get_layerwise_info(layer)
-        if not info.can_load():
-            info.reset()
-            continue
-
-        # Deferred attention-like layers are processed after all other layers
-        if is_deferred_attention_layer(layer):
-            deferred_attn.append((layer, info))
-            continue
-
-        # No weights were loaded
-        if info.load_numel <= 0:
-            # first load: checkpoint did not contain weights for this layer
-            if info.kernel_tensors is None:
-                _layerwise_process(layer, info)
+    try:
+        for layer in model.modules():
+            info = get_layerwise_info(layer)
+            if not info.can_load():
+                info.reset()
                 continue
 
-            # reloading: place kernel tensors back as a fallback. Always place, even
-            # when nothing is loadable (load_numel_total == 0), so parameter-alias
-            # buffers on such layers are restored rather than left deleted.
-            if info.load_numel_total > 0:  # type: ignore[operator]
-                logger.warning("%s: Failed to load weights", layer.__class__.__name__)
-            _place_kernel_tensors(layer, info)
+            # Deferred attention-like layers are processed after all other layers
+            if is_deferred_attention_layer(layer):
+                deferred_attn.append((layer, info))
+                continue
 
-        # Process non-attention layers which did not load all elements. This can happen
-        # if the created weight has extra padding elements which are not loaded
-        # Having too many of these delayed layers can lead to excess memory usage
-        # see Limitations(4)
-        elif info.defer_processing or info.load_numel < info.load_numel_total:  # type: ignore[operator]
-            _check_requantization_source_fully_loaded(layer, info)
-            logger.debug("%s: Delayed processing", layer.__class__.__name__)
-            _layerwise_process(layer, info)
+            # No weights were loaded
+            if info.load_numel <= 0:
+                # first load: checkpoint did not contain weights for this layer
+                if info.kernel_tensors is None:
+                    _layerwise_process(layer, info)
+                    continue
 
-        info.reset()
+                # reloading: place kernel tensors back as a fallback. Always place, even
+                # when nothing is loadable (load_numel_total == 0), so parameter-alias
+                # buffers on such layers are restored rather than left deleted.
+                if info.load_numel_total > 0:  # type: ignore[operator]
+                    logger.warning(
+                        "%s: Failed to load weights", layer.__class__.__name__
+                    )
+                _place_kernel_tensors(layer, info)
 
-    # Process attention layers after all other layers are done
-    for layer, info in deferred_attn:
-        _finalize_attention_layer(layer, info, model_config)
-        info.reset()
+            # Process non-attention layers which did not load all elements. This can
+            # happen if the created weight has extra padding elements which are not
+            # loaded. Having too many of these delayed layers can lead to excess memory
+            # usage; see Limitations(4).
+            elif info.defer_processing or info.load_numel < info.load_numel_total:  # type: ignore[operator]
+                _check_requantization_source_fully_loaded(layer, info)
+                logger.debug("%s: Delayed processing", layer.__class__.__name__)
+                _layerwise_process(layer, info)
+
+            info.reset()
+
+        # Process attention layers after all other layers are done
+        for layer, info in deferred_attn:
+            _finalize_attention_layer(layer, info, model_config)
+            info.reset()
+    except Exception:
+        abort_layerwise_reload(model)
+        raise
 
     LOADING_LAYERS.clear()
 
@@ -386,6 +409,19 @@ def _reload_attention_scales(layer: torch.nn.Module, info: LayerReloadingInfo) -
     _copy_and_restore_kernel_tensors(layer, info)
 
 
+def _check_stacked_shards_fully_loaded(layer: torch.nn.Module) -> None:
+    """Raise if a stacked/fused linear parameter received only a subset of shards."""
+    pop_missing = getattr(layer, "pop_missing_shards", None)
+    if pop_missing is None:
+        return
+    missing = pop_missing()
+    if missing:
+        prefix = getattr(layer, "prefix", "") or layer.__class__.__name__
+        raise ValueError(
+            f"{prefix}: the checkpoint is missing fused parameter shard(s): {missing}."
+        )
+
+
 def _layerwise_process(layer: torch.nn.Module, info: LayerReloadingInfo):
     """Finalize layer loading after all weights have been buffered.
 
@@ -395,6 +431,8 @@ def _layerwise_process(layer: torch.nn.Module, info: LayerReloadingInfo):
     3. Runs quantization processing if applicable
     4. Copies processed values back to original tensor storage
     """
+    _check_stacked_shards_fully_loaded(layer)
+
     # Materialize layer tensors onto device
     materialize_layer(layer, info)
 
@@ -407,6 +445,8 @@ def _layerwise_process(layer: torch.nn.Module, info: LayerReloadingInfo):
         param = getattr(layer, name)
         args.arguments["param"] = param
         param.weight_loader(*args.args, **args.kwargs)
+    if hasattr(layer, "loaded_shard_ids"):
+        layer.loaded_shard_ids.clear()
 
     _process_loaded_layer(layer, info)
     logger.debug("%s: Processed", layer.__class__.__name__)

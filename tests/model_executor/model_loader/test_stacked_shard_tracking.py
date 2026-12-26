@@ -165,3 +165,133 @@ def test_loader_lists_missing_shards_as_weights_not_loaded():
         loader.track_weights_loading(model, loaded)
     assert "'layer.qkv_proj.weight.k'" in str(exc.value)
     assert "'layer.qkv_proj.weight.v'" in str(exc.value)
+
+
+@pytest.mark.parametrize("defer_processing", [False, True])
+@pytest.mark.parametrize("padding_size", [0, 3])
+def test_layerwise_reload_rejects_missing_fused_shard_and_recovers(
+    defer_processing: bool, padding_size: int
+):
+    """Regression test for #77960: layerwise reload must reject a partially
+    loaded MergedColumnParallelLinear / QKVParallelLinear instead of zeroing or
+    corrupting the missing slice, restore saved kernel tensors, and allow a
+    subsequent complete reload to succeed."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    model = nn.Module()
+    model.gate_up_proj = MergedColumnParallelLinear(
+        HIDDEN, [4, 4], bias=False, padding_size=padding_size
+    )
+    model.qkv_proj = make_qkv()
+
+    gate0 = torch.full((4, HIDDEN), 2.0)
+    up0 = torch.full((4, HIDDEN), 3.0)
+    model.gate_up_proj.weight.weight_loader(model.gate_up_proj.weight, gate0, 0)
+    model.gate_up_proj.weight.weight_loader(model.gate_up_proj.weight, up0, 1)
+    load(model.qkv_proj, Q, K, V)
+    # Intentionally do NOT call pop_missing_shards() here to verify
+    # initialize_layerwise_reload clears cold-start shard records.
+
+    orig_ptr = model.gate_up_proj.weight.data_ptr()
+    orig_snapshot = model.gate_up_proj.weight.detach().clone()
+    cfg = SimpleNamespace(dtype=model.gate_up_proj.weight.dtype)
+
+    record_metadata_for_reloading(model)
+    initialize_layerwise_reload(model, defer_processing=defer_processing)
+
+    # Supply only up_proj (shard 1), omitting gate_proj (shard 0), plus all of qkv.
+    up1 = torch.full((4, HIDDEN), 7.0)
+    model.gate_up_proj.weight.weight_loader(model.gate_up_proj.weight, up1, 1)
+    load(model.qkv_proj, Q, K, V)
+
+    with pytest.raises(ValueError, match=r"missing fused parameter shard.*weight\.0"):
+        finalize_layerwise_reload(model, cfg)
+
+    # Kernel tensor address and pre-reload gate_up_proj values remain intact.
+    assert not model.gate_up_proj.weight.is_meta
+    assert model.gate_up_proj.weight.data_ptr() == orig_ptr
+    assert torch.equal(model.gate_up_proj.weight, orig_snapshot)
+
+    # Subsequent complete reload succeeds cleanly.
+    gate2 = torch.full((4, HIDDEN), 11.0)
+    up2 = torch.full((4, HIDDEN), 13.0)
+    initialize_layerwise_reload(model, defer_processing=defer_processing)
+    model.gate_up_proj.weight.weight_loader(model.gate_up_proj.weight, gate2, 0)
+    model.gate_up_proj.weight.weight_loader(model.gate_up_proj.weight, up2, 1)
+    load(model.qkv_proj, Q, K, V)
+    finalize_layerwise_reload(model, cfg)
+
+    assert model.gate_up_proj.weight.data_ptr() == orig_ptr
+    assert torch.equal(model.gate_up_proj.weight[:4], gate2)
+    assert torch.equal(model.gate_up_proj.weight[4:8], up2)
+    if padding_size:
+        assert not model.gate_up_proj.weight[8:].any()
+
+
+@pytest.mark.parametrize("padding_size", [0, 3])
+def test_direct_reload_rejects_missing_fused_shard_and_recovers(padding_size: int):
+    """Direct reload must also reject a fused parameter when one of its
+    checkpoint shards is missing, and recover on a subsequent full reload."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+        track_loaded_params,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    class _FusedMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = MergedColumnParallelLinear(
+                HIDDEN, [4, 4], bias=False, padding_size=padding_size
+            )
+
+        def load_weights(self, weights):
+            loaded = set()
+            for name, tensor in weights:
+                shard_id = 0 if "gate_proj" in name else 1
+                self.gate_up_proj.weight.weight_loader(
+                    self.gate_up_proj.weight, tensor, shard_id
+                )
+                loaded.add("gate_up_proj.weight")
+            return loaded
+
+    cfg = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False,
+        quantization=None,
+        dtype=torch.float32,
+    )
+    dev = torch.device("cpu")
+    model = _FusedMLP()
+    track_loaded_params(model)
+    gate0 = torch.full((4, HIDDEN), 2.0)
+    up0 = torch.full((4, HIDDEN), 3.0)
+    model.load_weights([("gate_proj.weight", gate0), ("up_proj.weight", up0)])
+    process_weights_after_loading(model, cfg, dev)
+    orig_ptr = model.gate_up_proj.weight.data_ptr()
+
+    begin_direct_reload(model)
+    up1 = torch.full((4, HIDDEN), 5.0)
+    model.load_weights([("up_proj.weight", up1)])
+    with pytest.raises(
+        RuntimeError, match=r"fused parameter shard.*gate_up_proj\.weight\.0"
+    ):
+        finish_direct_reload(model, cfg, dev)
+
+    # Full reload repairs the model at the original storage address.
+    gate2 = torch.full((4, HIDDEN), 9.0)
+    up2 = torch.full((4, HIDDEN), 11.0)
+    begin_direct_reload(model)
+    model.load_weights([("gate_proj.weight", gate2), ("up_proj.weight", up2)])
+    finish_direct_reload(model, cfg, dev)
+    assert model.gate_up_proj.weight.data_ptr() == orig_ptr
+    assert torch.equal(model.gate_up_proj.weight[:4], gate2)
+    assert torch.equal(model.gate_up_proj.weight[4:8], up2)

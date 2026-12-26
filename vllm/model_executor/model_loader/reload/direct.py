@@ -178,6 +178,9 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
     names = model.__dict__.get("_loaded_params")
     if names is not None:
         names.add(name)
+    marked = model.__dict__.get("_marked_params")
+    if marked is not None:
+        marked.add(name)
 
 
 def _check_update_complete(
@@ -188,6 +191,25 @@ def _check_update_complete(
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name.
     Returns the ids of the parameters a partial update sent and left out."""
+    marked = model.__dict__.pop("_marked_params", set())
+    missing_shards = [
+        f"{mod_name}.{shard}" if mod_name else shard
+        for mod_name, module in model.named_modules()
+        if hasattr(module, "pop_missing_shards")
+        for shard in module.pop_missing_shards()
+        if (
+            f"{mod_name}.{shard.split('.', 1)[0]}"
+            if mod_name
+            else shard.split(".", 1)[0]
+        )
+        not in marked
+    ]
+    if missing_shards:
+        raise RuntimeError(
+            f"direct reload: the update did not load {len(missing_shards)} "
+            f"fused parameter shard(s) (e.g. {missing_shards[:8]}); every "
+            "update must resend them, start a new full update"
+        )
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
     if loaded is None or required is None:  # the model does not report loads
@@ -418,6 +440,10 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
 
     # nothing above modified the model
     model._direct_reload_begun = True  # one finish per begin
+    model._marked_params = set()
+    for module in model.modules():
+        if hasattr(module, "loaded_shard_ids"):
+            module.loaded_shard_ids.clear()
     track_loaded_params(model)
     for _, t in loadable_tensors(model):
         t.__dict__.pop("_runtime_layout", None)

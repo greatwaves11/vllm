@@ -74,8 +74,10 @@ def finish_reload(
     """Complete the weight update `start_reload` began."""
     global _weight_update_active
     _weight_update_active = False
-    if reloads_directly(model):
-        finish_direct_reload(model, model_config, device, allow_partial)
-    else:
-        finalize_layerwise_reload(model, model_config)
-    maybe_rewrap_lora(model)
+    try:
+        if reloads_directly(model):
+            finish_direct_reload(model, model_config, device, allow_partial)
+        else:
+            finalize_layerwise_reload(model, model_config)
+    finally:
+        maybe_rewrap_lora(model)

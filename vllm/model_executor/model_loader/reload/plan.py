@@ -161,11 +161,19 @@ def plan_loads(
     targets = Targets(model)
     # the trace loads nothing: keep it out of the update's completeness record
     loaded = model.__dict__.pop("_loaded_params", None)
+    saved_shards = [
+        (m, {k: set(v) for k, v in m.loaded_shard_ids.items()})
+        for m in model.modules()
+        if hasattr(m, "loaded_shard_ids")
+    ]
     try:
         traced = trace_loads(model, metas, targets)
     finally:
         if loaded is not None:
             model._loaded_params = loaded
+        for m, shard_map in saved_shards:
+            m.loaded_shard_ids.clear()
+            m.loaded_shard_ids.update(shard_map)
     if traced.lonely:
         lonely = traced.lonely
         raise RuntimeError(
